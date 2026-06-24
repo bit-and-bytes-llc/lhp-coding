@@ -64,9 +64,9 @@ class EventSeeder extends Seeder
 
     public function run(): void
     {
-        $rows = (int) (env('SEED_ROWS', 1_250_000));
+        $rows = (int) config('seeding.rows', 1_250_000);
 
-        $this->command?->info("Seeding {$rows} events...");
+        $this->command->info("Seeding {$rows} events...");
 
         $start = microtime(true);
 
@@ -77,7 +77,7 @@ class EventSeeder extends Seeder
 
         $elapsed = round(microtime(true) - $start, 1);
         $rate = $elapsed > 0 ? round($rows / $elapsed) : $rows;
-        $this->command?->info("Done. {$rows} events in {$elapsed}s ({$rate} rows/s).");
+        $this->command->info("Done. {$rows} events in {$elapsed}s ({$rate} rows/s).");
     }
 
     /**
@@ -103,6 +103,7 @@ class EventSeeder extends Seeder
         $typeWeights = $this->cumulativeWeights([20, 14, 22, 12, 12, 8, 8, 4]);
         $statusWeights = $this->cumulativeWeights([12, 70, 8, 10]);
         $anchorCount = count(self::CITY_ANCHORS);
+        $imagePools = $this->imagePools();
 
         $remaining = $count;
         $done = 0;
@@ -110,6 +111,7 @@ class EventSeeder extends Seeder
         while ($remaining > 0) {
             $batchSize = min(self::CHUNK, $remaining);
             $batch = [];
+            $imageBatch = [];
 
             for ($i = 0; $i < $batchSize; $i++) {
                 $type = self::TYPES[$this->pick($typeWeights)];
@@ -138,8 +140,10 @@ class EventSeeder extends Seeder
                     '{{PRICE}}' => (string) (mt_rand(0, 25000) / 100),
                 ]);
 
+                $id = $this->uuidv4();
+
                 $batch[] = [
-                    'id' => $this->uuidv4(),
+                    'id' => $id,
                     'user_id' => mt_rand(1, $userMax),
                     'type' => $type,
                     'status' => $status,
@@ -150,17 +154,37 @@ class EventSeeder extends Seeder
                     'created_at' => $now,
                     'updated_at' => $now,
                 ];
+
+                [$primaryImage, $secondaryImage] = $this->imagePairFor($type, $imagePools);
+
+                $imageBatch[] = [
+                    'event_id' => $id,
+                    'path' => $primaryImage,
+                    'position' => 0,
+                    'is_primary' => 1,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+                $imageBatch[] = [
+                    'event_id' => $id,
+                    'path' => $secondaryImage,
+                    'position' => 1,
+                    'is_primary' => 0,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
             }
 
-            DB::transaction(function () use ($batch) {
+            DB::transaction(function () use ($batch, $imageBatch) {
                 DB::table('events')->insert($batch);
+                DB::table('event_images')->insert($imageBatch);
             });
 
             $done += $batchSize;
             $remaining -= $batchSize;
 
-            if ($done % (self::CHUNK * 25) === 0 || $remaining === 0) {
-                $this->command?->getOutput()?->writeln("  inserted {$done}/{$count}");
+            if ($this->command !== null && ($done % (self::CHUNK * 25) === 0 || $remaining === 0)) {
+                $this->command->getOutput()->writeln("  inserted {$done}/{$count}");
             }
         }
     }
@@ -234,14 +258,14 @@ class EventSeeder extends Seeder
             'notes' => '',
         ];
 
-        $encoded = json_encode($payload);
+        $encoded = (string) json_encode($payload);
         $pad = self::PAYLOAD_AVG_BYTES - strlen($encoded);
         if ($pad > 0) {
             $payload['notes'] = str_repeat('Lorem ipsum dolor sit amet consectetur adipiscing elit. ', (int) ceil($pad / 56));
             $payload['notes'] = substr($payload['notes'], 0, $pad);
         }
 
-        return json_encode($payload);
+        return (string) json_encode($payload);
     }
 
     private function venueName(): string
@@ -257,16 +281,51 @@ class EventSeeder extends Seeder
         return str_replace(['\\', '"'], ['\\\\', '\\"'], $value);
     }
 
+    /**
+     * @return array<string, non-empty-array<int, string>>
+     */
+    private function imagePools(): array
+    {
+        $configured = config('seeding.event_image_urls', []);
+        $fallback = [
+            'concert' => ['events/concert-1.jpg', 'events/concert-2.jpg'],
+        ];
+
+        return $configured !== [] ? $configured : $fallback;
+    }
+
+    /**
+     * @param  array<string, non-empty-array<int, string>>  $imagePools
+     * @return array{0: string, 1: string}
+     */
+    private function imagePairFor(string $type, array $imagePools): array
+    {
+        $pool = array_values($imagePools[$type] ?? $imagePools['concert']);
+        $primaryIndex = mt_rand(0, count($pool) - 1);
+        $secondaryIndex = $primaryIndex;
+
+        if (count($pool) > 1) {
+            while ($secondaryIndex === $primaryIndex) {
+                $secondaryIndex = mt_rand(0, count($pool) - 1);
+            }
+        }
+
+        return [$pool[$primaryIndex], $pool[$secondaryIndex]];
+    }
+
     private function uuidv4(): string
     {
         $data = random_bytes(16);
-        $data[6] = chr((ord($data[6]) & 0x0f) | 0x40);
-        $data[8] = chr((ord($data[8]) & 0x3f) | 0x80);
+        $data[6] = chr((ord($data[6]) & 0x0F) | 0x40);
+        $data[8] = chr((ord($data[8]) & 0x3F) | 0x80);
 
         return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($data), 4));
     }
 
-    /** @return array<int,int> */
+    /**
+     * @param  array<int,int>  $weights
+     * @return array<int,int>
+     */
     private function cumulativeWeights(array $weights): array
     {
         $cumulative = [];
@@ -282,7 +341,7 @@ class EventSeeder extends Seeder
     /** @param array<int,int> $cumulative */
     private function pick(array $cumulative): int
     {
-        $total = end($cumulative);
+        $total = (int) end($cumulative);
         $roll = mt_rand(1, $total);
         foreach ($cumulative as $index => $threshold) {
             if ($roll <= $threshold) {
